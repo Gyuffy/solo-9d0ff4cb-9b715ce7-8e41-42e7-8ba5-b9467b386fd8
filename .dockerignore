@@ -1,0 +1,10 @@
+# 镜像构建上下文排除项
+.git
+.gitignore
+__pycache__
+**/__pycache__
+.pytest_cache
+data/*.db
+data/*.db-wal
+data/*.db-shm
+*.md

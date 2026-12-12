@@ -1,0 +1,23 @@
+services:
+  quilt-api:
+    build: .
+    image: quilt-teardown-api:1.0
+    container_name: quilt-teardown-api
+    ports:
+      - "8000:8000"
+    environment:
+      QUILT_DB_PATH: /app/data/quilt.db
+    volumes:
+      # SQLite 数据持久化到宿主 ./data，重启/重建容器不丢实拆记录
+      - ./data:/app/data
+    restart: unless-stopped
+
+  # 可选：容器内端到端自测（只跑标准库脚本，对 quilt-api 发 HTTP）
+  #   docker compose --profile test run --rm selfcheck
+  selfcheck:
+    build: .
+    image: quilt-teardown-api:1.0
+    profiles: ["test"]
+    command: ["python", "scripts/selfcheck.py", "--base-url", "http://quilt-api:8000"]
+    depends_on:
+      - quilt-api

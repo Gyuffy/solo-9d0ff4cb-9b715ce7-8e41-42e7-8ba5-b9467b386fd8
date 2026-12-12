@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# SQLite 运行数据（保留 data 目录与 .gitkeep）
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# 本地工具/临时文件
+/tmp/
+*.log

@@ -1,0 +1,3 @@
+# 本地/CI 自测依赖（镜像运行时不需要；容器内端到端自测仅用 scripts/selfcheck.py 标准库）
+pytest==9.2.0
+httpx==0.29.0
