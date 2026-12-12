@@ -114,8 +114,80 @@ def _latest_plan_row(db: sqlite3.Connection, manifest_id: int) -> Optional[sqlit
     ).fetchone()
 
 
-def _plan_public(row: sqlite3.Row) -> dict[str, Any]:
+def _archive_cuts(db: sqlite3.Connection, mid: int, cuts: list[dict[str, Any]]) -> None:
+    """把当前台账中的实拆登记原样写入不可变存档（已存档的跳过）。
+
+    历史试算版本只引用存档 id：备注等长文本全库只存一份；
+    之后撤销/更正登记只动当前台账 cut_records，不改存档，
+    已保存的版本按版号仍能还原出同一时刻的实拆明细。
+    """
+    for c in cuts:
+        db.execute(
+            """
+            INSERT OR IGNORE INTO cut_entries
+                (manifest_id, cut_id, seam_id, operator, note, cut_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (mid, c["id"], c["seam_id"], c["operator"], c["note"], c["cut_at"]),
+        )
+
+
+def _cut_views_by_ids(
+    db: sqlite3.Connection, mid: int, cut_ids: list[int]
+) -> list[dict[str, Any]]:
+    """按存档 id 序列还原某版试算时刻的实拆明细（字段与顺序同 _cuts）。"""
+    if not cut_ids:
+        return []
+    marks = ",".join("?" for _ in cut_ids)
+    rows = db.execute(
+        f"""
+        SELECT ce.cut_id AS id, ce.manifest_id AS manifest_id, ce.seam_id AS seam_id,
+               ce.operator AS operator, ce.note AS note, ce.cut_at AS cut_at,
+               s.code AS seam_code, s.length AS seam_length,
+               pa.code AS a_code, pb.code AS b_code, s.piece_a_id, s.piece_b_id
+        FROM cut_entries ce
+        JOIN seams s ON s.id = ce.seam_id
+        JOIN pieces pa ON pa.id = s.piece_a_id
+        JOIN pieces pb ON pb.id = s.piece_b_id
+        WHERE ce.manifest_id = ? AND ce.cut_id IN ({marks})
+        """,
+        (mid, *cut_ids),
+    ).fetchall()
+    by_id = {r["id"]: _row_to_dict(r) for r in rows}
+    return [by_id[cid] for cid in cut_ids if cid in by_id]
+
+
+def _extra_view_from_cut(v: dict[str, Any]) -> dict[str, Any]:
+    """由实拆明细行还原「清单外多拆」条目（字段与顺序同 _rework_payload 中的构造）。"""
+    return {
+        "seam_id": v["seam_id"],
+        "code": v["seam_code"],
+        "a_code": v["a_code"],
+        "b_code": v["b_code"],
+        "length": v["seam_length"],
+        "operator": v["operator"],
+        "cut_at": v["cut_at"],
+        "note": v["note"],
+    }
+
+
+def _plan_public(db: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     data = json.loads(row["result_json"] or "{}")
+    refs_raw = row["cut_entry_ids"] if "cut_entry_ids" in row.keys() else None
+    if refs_raw:
+        # 新格式：实拆明细/清单外明细存的是存档 id，读取时还原同一时刻的台账
+        refs = json.loads(refs_raw)
+        rework = data.get("rework")
+        if isinstance(rework, dict):
+            views = _cut_views_by_ids(db, row["manifest_id"], refs.get("records", []))
+            rework["cut_records"] = views
+            by_id = {v["id"]: v for v in views}
+            rework["extra_than_last_plan"] = [
+                _extra_view_from_cut(by_id[cid])
+                for cid in refs.get("extra", [])
+                if cid in by_id
+            ]
+    # 旧格式（cut_entry_ids 为 NULL）：result_json 内嵌完整明细，原样返回
     data["id"] = row["id"]
     data["manifest_id"] = row["manifest_id"]
     data["created_at"] = row["created_at"]
@@ -158,7 +230,7 @@ def build_manifest_detail(db: sqlite3.Connection, manifest_id: int) -> dict[str,
             "remaining_seam_count": len(seams) - len(cuts),
             "remaining_length": round(remaining_length, 6),
         },
-        "latest_plan": _plan_public(latest) if latest else None,
+        "latest_plan": _plan_public(db, latest) if latest else None,
     }
 
 
@@ -459,8 +531,8 @@ def _rework_payload(
     cut_edges: list[solver.SeamEdge],
     forced: dict[int, int],
     min_counts: tuple[int, int],
-) -> dict[str, Any]:
-    """组装不可行时的实拆记录 + 返工提示。"""
+) -> tuple[dict[str, Any], list[int]]:
+    """组装不可行时的实拆记录 + 返工提示；同时返回「清单外多拆」条目的实拆 id 序列。"""
     pid_to_idx = {p["id"]: i for i, p in enumerate(pieces)}
     seam_by_id = {s["id"]: s for s in seams}
 
@@ -489,12 +561,14 @@ def _rework_payload(
     # 对照上一版清单：哪些实拆缝不在上一版待拆清单里（清单外拆缝）
     latest = _latest_plan_row(db, mid)
     extra_cut_views: list[dict] = []
+    extra_cut_ids: list[int] = []
     planned_cut_ids: set[int] = set()
     if latest is not None:
         planned_cut_ids = set(json.loads(latest["cut_seam_ids"] or "[]"))
         for c in cuts:
             if c["seam_id"] not in planned_cut_ids:
                 s = seam_by_id[c["seam_id"]]
+                extra_cut_ids.append(c["id"])
                 extra_cut_views.append(
                     {
                         "seam_id": c["seam_id"],
@@ -599,14 +673,18 @@ def _rework_payload(
         "rework_hints": hints,
         "minimal_restore": minimal_view,
         "single_restore_options": single_view,
-    }
+    }, extra_cut_ids
 
 
 def solve_and_save(db: sqlite3.Connection, mid: int) -> dict[str, Any]:
-    m = _get_manifest_row(db, mid)  # 404 if missing
+    # 整个试算在一个写事务内完成：本版的实拆明细与返工建议对应同一时刻的台账，
+    # 试算期间的并发更正（撤销/重登记）要么整体在版内、要么整体在版外。
+    db.execute("BEGIN IMMEDIATE")
+    _get_manifest_row(db, mid)  # 404 if missing
     pieces, classes, n, remaining, cut_edges, forced, min_counts = _load_graph(db, mid)
     seams = _seams(db, mid)
     cuts = _cuts(db, mid)
+    _archive_cuts(db, mid, cuts)
 
     outcome = solver.solve_partition(n, remaining, forced, min_counts)
 
@@ -632,6 +710,8 @@ def solve_and_save(db: sqlite3.Connection, mid: int) -> dict[str, Any]:
             "next_steps": "老师按现场实际拆除登记 POST /api/manifests/{id}/cuts；"
                           "登记后再次调用本接口即按剩下的缝重排下一份清单。",
         }
+        stored_result = result
+        refs_json = None
         feasible_int = 1
         total_len = outcome.total_length
         cut_ids_json = json.dumps([v["seam_id"] for v in cut_views])
@@ -639,7 +719,7 @@ def solve_and_save(db: sqlite3.Connection, mid: int) -> dict[str, Any]:
             {str(v["piece_id"]): v["class_order"] for v in assignment_view}
         )
     else:
-        rework = _rework_payload(
+        rework, extra_cut_ids = _rework_payload(
             db, mid, pieces, seams, cuts, n, remaining, cut_edges, forced, min_counts
         )
         result = {
@@ -648,6 +728,19 @@ def solve_and_save(db: sqlite3.Connection, mid: int) -> dict[str, Any]:
             "masks_evaluated": outcome.masks_evaluated,
             "rework": rework,
         }
+        # 磁盘优化：实拆明细与清单外明细不随每版重复落库，只存不可变存档的
+        # id 序列（plans.cut_entry_ids）；读取时按 id 还原，响应字段逐字不变。
+        stored_result = {
+            **result,
+            "rework": {
+                **rework,
+                "cut_records": None,
+                "extra_than_last_plan": None,
+            },
+        }
+        refs_json = json.dumps(
+            {"records": [c["id"] for c in cuts], "extra": extra_cut_ids}
+        )
         feasible_int = 0
         total_len = None
         cut_ids_json = "[]"
@@ -656,15 +749,15 @@ def solve_and_save(db: sqlite3.Connection, mid: int) -> dict[str, Any]:
     cur = db.execute(
         """
         INSERT INTO plans (manifest_id, created_at, feasible, total_cut_length,
-                           cut_seam_ids, assignment, result_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+                           cut_seam_ids, assignment, result_json, cut_entry_ids)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (mid, now_iso(), feasible_int, total_len, cut_ids_json, assignment_json,
-         json.dumps(result, ensure_ascii=False)),
+         json.dumps(stored_result, ensure_ascii=False), refs_json),
     )
     db.commit()
     row = db.execute("SELECT * FROM plans WHERE id = ?", (cur.lastrowid,)).fetchone()
-    return _plan_public(row)
+    return _plan_public(db, row)
 
 
 def list_plans(db: sqlite3.Connection, mid: int) -> list[dict[str, Any]]:
@@ -689,7 +782,7 @@ def get_plan(db: sqlite3.Connection, mid: int, plan_id: int) -> dict[str, Any]:
     ).fetchone()
     if row is None:
         raise ApiError(404, f"清单 {mid} 的试算版本 {plan_id} 不存在")
-    return _plan_public(row)
+    return _plan_public(db, row)
 
 
 def latest_plan(db: sqlite3.Connection, mid: int) -> dict[str, Any]:
@@ -697,7 +790,7 @@ def latest_plan(db: sqlite3.Connection, mid: int) -> dict[str, Any]:
     row = _latest_plan_row(db, mid)
     if row is None:
         raise ApiError(404, "尚未试算，请先 POST /api/manifests/{id}/plans")
-    return _plan_public(row)
+    return _plan_public(db, row)
 
 
 # ---------------------------------------------------------------------------

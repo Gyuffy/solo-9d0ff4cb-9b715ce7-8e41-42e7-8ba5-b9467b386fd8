@@ -89,7 +89,24 @@ CREATE TABLE IF NOT EXISTS plans (
     total_cut_length REAL,
     cut_seam_ids TEXT NOT NULL DEFAULT '[]',
     assignment TEXT NOT NULL DEFAULT '{}',
-    result_json TEXT NOT NULL DEFAULT '{}'
+    result_json TEXT NOT NULL DEFAULT '{}',
+    -- 该版引用的实拆存档 id 序列（JSON：{"records": [...], "extra": [...]}）。
+    -- NULL 表示旧格式：result_json 内嵌完整实拆明细，按原样读取。
+    cut_entry_ids TEXT
+);
+
+-- 实拆存档：每次登记的不可变副本。当前台账 cut_records 可撤销/更正，
+-- 存档行永不修改、永不删除；历史试算版本按存档 id 还原同一时刻的台账明细，
+-- 备注等长文本全库只存一份，不再随每个版本重复落库。
+CREATE TABLE IF NOT EXISTS cut_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    manifest_id INTEGER NOT NULL REFERENCES manifests(id) ON DELETE CASCADE,
+    cut_id INTEGER NOT NULL,
+    seam_id INTEGER NOT NULL,
+    operator TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    cut_at TEXT NOT NULL,
+    UNIQUE (manifest_id, cut_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_pieces_manifest ON pieces(manifest_id);
@@ -97,13 +114,26 @@ CREATE INDEX IF NOT EXISTS idx_classes_manifest ON classes(manifest_id);
 CREATE INDEX IF NOT EXISTS idx_seams_manifest ON seams(manifest_id);
 CREATE INDEX IF NOT EXISTS idx_cuts_manifest ON cut_records(manifest_id);
 CREATE INDEX IF NOT EXISTS idx_plans_manifest ON plans(manifest_id);
+CREATE INDEX IF NOT EXISTS idx_cut_entries_manifest ON cut_entries(manifest_id);
 """
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """旧库就地升级：plans 增加 cut_entry_ids 列。
+
+    历史版本行保持原格式（result_json 内嵌完整明细、cut_entry_ids 为 NULL），
+    仍按原接口原样查询；新版本行才使用存档引用。
+    """
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(plans)")}
+    if cols and "cut_entry_ids" not in cols:
+        conn.execute("ALTER TABLE plans ADD COLUMN cut_entry_ids TEXT")
 
 
 def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         conn.close()

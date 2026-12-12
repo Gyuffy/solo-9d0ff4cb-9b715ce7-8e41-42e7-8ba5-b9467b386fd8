@@ -28,6 +28,10 @@
 | 登记现场拆过的缝，哪怕清单外 | `POST /cuts` 接受清单内任意缝；重复登记幂等；自动标出「上一版清单外多拆的缝」 | `test_cut_planned_and_extra_then_replan_...` |
 | 下一份清单按剩下的缝重排 | 每次 `POST /plans` 以「无实拆记录的缝」为剩余图重新求解并保存为新版本，可查历史 | 链场景 S3+S2 拆后重排不可行；撤销后重排可行 |
 | 分不出两片时显示实拆记录 + 返工提示 | 不可行响应含 `rework.cut_records`、连通块诊断、中文提示、**最小恢复缝集合（MST 搜索）**与单道恢复候选 | 全拆/多拆场景单测与自测第 [5] 组 |
+| 历史版本磁盘占用（每版不再重存全部备注） | 实拆登记写入**不可变存档** `cut_entries`；版本行只在 `plans.cut_entry_ids` 记存档 id 序列，读取时按 id 还原，响应字段逐字不变 | `tests/test_versioned_storage.py`：64 道补记（各 300 位随机备注）+ 每道一次试算，增长 **304 KiB ≤ 384 KiB** |
+| 每次试算独立版号、重启后按版号可查 | `plans.id` 自增即版号；存档行永不修改/删除，撤销+换人登记不影响已存版本 | 撤销/重登记/重启后逐字段比对测试 |
+| 试算版本对应同一时刻台账 | `POST /plans` 整体在 `BEGIN IMMEDIATE` 事务内读取并落库 | 快照一致性测试（明细/汇总/提示互相对应） |
+| 旧库历史版沿用原接口查询 | 启动时自动迁移：`plans` 增加 `cut_entry_ids` 列、新建 `cut_entries`；旧格式行（`cut_entry_ids` 为 NULL）按原样返回 | 旧库迁移测试（手工旧库 + 原接口读取） |
 | Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（含健康检查、数据卷、可选 selfcheck profile） | compose YAML 结构校验通过；应用以相同 CMD 经 uvicorn 实测 |
 | 在 /docs 试算并登记 | OpenAPI 含全部接口与请求体 schema；`/docs` 200 | `test_health_and_docs`、selfcheck [1] |
 
@@ -168,8 +172,27 @@ curl -sS -X POST http://localhost:8000/api/manifests/1/plans
 `manifests`（清单）、`pieces`（布片，清单内 code 唯一）、`classes`（恰好两个班，
 `sort_order` 0/1）、`class_signed_pieces`（班-署名片多对多）、`seams`（缝，
 两端外键到 pieces，长度 CHECK>0，清单内 code 唯一）、`cut_records`（实拆记录，
-`(manifest_id, seam_id)` 唯一，重复登记幂等）、`plans`（每版试算的完整结果 JSON +
-可行性/总长/跨缝 id 冗余列）。连接开启外键与 WAL；路径由 `QUILT_DB_PATH` 控制。
+`(manifest_id, seam_id)` 唯一，重复登记幂等）、`plans`（每版试算的结果 JSON +
+可行性/总长/跨缝 id 冗余列 + `cut_entry_ids` 存档引用列）、
+`cut_entries`（实拆**不可变存档**，`(manifest_id, cut_id)` 唯一）。
+连接开启外键与 WAL；路径由 `QUILT_DB_PATH` 控制。
+
+### 历史版本的磁盘优化（为什么不随版本重复存备注）
+
+- 问题：不可行版本的返工明细包含**截至当时全部实拆记录**（含 300 位备注），
+  若每版整体落库，64 道补记 + 64 次试算将增长约 **2256 KiB**（实测优化前）。
+- 方案：实拆登记在保存版本时先写入不可变存档 `cut_entries`（每条登记全库只存一份）；
+  版本行的 `result_json` 不再内嵌 `rework.cut_records` / `extra_than_last_plan`，
+  只在 `plans.cut_entry_ids` 记录两份存档 id 序列（实拆明细、清单外明细）。
+  读取版本时按 id 从存档还原，**响应字段与试算当时逐字相同**。
+- 效果：同场景增长 **304 KiB ≤ 384 KiB**（`scripts/storage_check.py` 实测，
+  正常停服后计量全部持久文件）。
+- 不可变性：存档行永不修改、永不删除；撤销实拆只删当前台账 `cut_records`，
+  换人重登记产生新行新存档，历史版本按版号查询不受任何影响。
+- 一致性：`POST /plans` 在 `BEGIN IMMEDIATE` 事务内完成全部读取与落库，
+  试算期间的并发更正要么整体在版内、要么整体在版外。
+- 旧库兼容：启动时自动 `ALTER TABLE plans ADD COLUMN cut_entry_ids` 并创建
+  `cut_entries`；旧格式版本行（`cut_entry_ids` 为 NULL）按原接口原样返回。
 
 ### 目录
 
@@ -183,8 +206,11 @@ app/
 tests/
   test_solver.py # 求解器单测 + 独立暴力对照 + 60 组随机图 + 16 片性能
   test_api.py    # TestClient 端到端：全流程、校验、持久化、增量录入
+  test_versioned_storage.py  # 版本磁盘占用（≤384 KiB）、版号独立、撤销/重登记/重启后
+                             # 按版号逐字段一致、快照一致性、旧库迁移兼容
 scripts/
   selfcheck.py   # 零依赖 HTTP 自测（可对运行中的服务或 --serve 进程内启动）
+  storage_check.py  # 磁盘占用实测：64 道补记 + 逐道试算，正常停服计量，含重启不变性验证
 Dockerfile  docker-compose.yml  requirements.txt  requirements-dev.txt
 ```
 
@@ -195,14 +221,19 @@ Dockerfile  docker-compose.yml  requirements.txt  requirements-dev.txt
 环境：Debian 12 + Python 3.11.2；无系统 pip/Docker，经用户级安装
 FastAPI 0.165.2 / Uvicorn 0.56.0 / Pydantic 2.14.4 / pytest 9.2.0 / httpx 0.29.0。
 
-1. **单元/接口测试：`python -m pytest -q` → `26 passed`**。
+1. **单元/接口测试：`python -m pytest -q` → `30 passed`**。
    覆盖：链状场景手算最优与确定性 tie-break；星形署名约束；最少片数超限；断图分法；
    拆碎后不可行与恢复提示；全拆需恢复 S1+S3；60 组随机图与**独立写法暴力枚举**
    在最优掩码与总长上逐一一致且满足全部不变量；16 片完全图（120 缝）枚举 65536 掩码
    正确得到 15 条跨边；API 全流程、7 类输入校验、404、幂等登记、撤销、
-   SQLite 跨连接持久化、增量录入与 16 片上限。
+   SQLite 跨连接持久化、增量录入与 16 片上限；**版本磁盘占用（64 道补记 + 逐道试算，
+   增长 304 KiB ≤ 384 KiB）、版号独立、撤销+换人登记+重启后按版号逐字段一致、
+   版本快照一致性、旧库迁移后历史版原接口可查**。
 2. **端到端自测：`python scripts/selfcheck.py --serve` → 32 项检查全部通过**
    （进程内临时 uvicorn + 临时 SQLite，标准库 urllib）。
+2b. **磁盘实测：`python scripts/storage_check.py` → 全部通过**（真实 uvicorn 服务，
+   正常停服计量：补记前 86,016 B → 补记后 397,312 B，增长 304.0 KiB；
+   撤销+换人登记+重启后按版号查询逐字段一致）。
 3. **真实 HTTP 服务**：以 Dockerfile 中相同的 uvicorn 命令后台启动
    （`QUILT_DB_PATH=/tmp/quilt-live/quilt.db`），`/api/health`、`/`（200 状态页）、
    `/docs`、`/openapi.json` 均 200；对其运行 `scripts/selfcheck.py --base-url
